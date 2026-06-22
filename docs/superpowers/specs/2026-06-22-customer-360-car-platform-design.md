@@ -222,7 +222,7 @@ erDiagram
 | kyc_updated_at | TIMESTAMP | |
 | match_confidence | VARCHAR(20) | high / medium / low |
 | pep_flag | BOOLEAN | Politically exposed person flag from KYC |
-| account_tenure_days | INT | Computed as days since earliest `party_account.open_date` |
+| account_tenure_days | INT | Nightly computed from earliest `party_account.open_date` across all active accounts; stored to simplify CAR joins |
 | created_at | TIMESTAMP | |
 | updated_at | TIMESTAMP | |
 
@@ -310,7 +310,7 @@ erDiagram
 
 ### 6.2 Technical Controls
 
-- **T0 (Platform tier):** Granted only to data platform engineers via IAM roles for raw S3, Glue job development, and KMS operations. No Redshift views or masking apply because T0 operates on raw infrastructure.
+- **T0 (Platform tier):** Granted only to data platform engineers via IAM roles for raw S3, Glue job development, and KMS operations. T0 is strictly infrastructure-level; it does not grant access to Customer 360 or CAR tables. Operational debugging in Redshift requires temporary T1 role assumption via a documented break-glass escalation path.
 - **Lake Formation:** column-level grants on S3 and Redshift Spectrum for T1/T2/T3.
 - **Redshift dynamic data masking:** masks email/phone for T2 users automatically.
 - **Pseudonymization:** `party_token = SHA-256(mal_party_id || daily_salt)`; reversible only by T0 via salt lookup in Secrets Manager.
@@ -377,7 +377,7 @@ The Customer Analytics Record (CAR) is a daily, pseudonymized feature record: on
 | consent_analytics | BOOLEAN | |
 | consent_ai_model | BOOLEAN | |
 | consent_marketing | BOOLEAN | |
-| data_quality_score | DECIMAL(3,2) | 0.0–1.0 |
+| data_quality_score | DECIMAL(3,2) | Placeholder 1.00 in v1; v2 will compute from per-column completeness weights (see Section 9.1) |
 
 ### 7.3 Population Logic
 
@@ -445,7 +445,7 @@ SELECT
   c.consent_analytics,
   c.consent_ai_model,
   c.consent_marketing,
-  1.00 AS data_quality_score
+  1.00 AS data_quality_score  -- placeholder for v1; computed in v2
 FROM customer_360.party p
 LEFT JOIN financial_features f ON p.mal_party_id = f.mal_party_id
 LEFT JOIN behavioral_features b ON p.mal_party_id = b.mal_party_id
@@ -499,7 +499,10 @@ WHERE c.consent_analytics = TRUE AND c.consent_ai_model = TRUE;
 - Schema conformance for all incoming sources.
 - Row count variance vs prior day (±20%).
 - Duplicate `mal_party_id` detection.
-- Null rate thresholds per column.
+- Null rate thresholds per column, configured in `config.data_quality_rules`:
+  - `mal_party_id`, `party_token`, `snapshot_date`: 0% null.
+  - Financial features: ≤5% null.
+  - Behavioral features: ≤15% null (expected for dormant users).
 - **PII leakage detection on CAR output:**
   - Column whitelist check: CAR output may only contain columns listed in `car_schema_v1.json`.
   - Regex scan for email, phone, and national ID patterns in string columns.
@@ -585,7 +588,44 @@ WHERE c.consent_analytics = TRUE AND c.consent_ai_model = TRUE;
 
 ---
 
-## 13. Appendix: Glossary
+## 13. Appendix: CAR Schema Contract (`car_schema_v1.json`)
+
+The following JSON contract defines the columns, types, and nullability for the AI team's daily CAR export. It is used for schema validation, contract tests, and PII leakage whitelist checks.
+
+```json
+{
+  "schema_version": "1.0.0",
+  "table": "analytics.car_daily",
+  "partition_key": "snapshot_date",
+  "format": "parquet",
+  "columns": [
+    {"name": "party_token", "type": "string", "nullable": false, "pii": false},
+    {"name": "snapshot_date", "type": "date", "nullable": false, "pii": false},
+    {"name": "match_confidence", "type": "string", "nullable": false, "pii": false},
+    {"name": "avg_balance_30d", "type": "decimal(18,2)", "nullable": true, "pii": false},
+    {"name": "txn_count_30d", "type": "int", "nullable": true, "pii": false},
+    {"name": "inflow_30d", "type": "decimal(18,2)", "nullable": true, "pii": false},
+    {"name": "outflow_30d", "type": "decimal(18,2)", "nullable": true, "pii": false},
+    {"name": "product_count", "type": "int", "nullable": true, "pii": false},
+    {"name": "app_sessions_30d", "type": "int", "nullable": true, "pii": false},
+    {"name": "unique_features_used_30d", "type": "int", "nullable": true, "pii": false},
+    {"name": "last_login_days", "type": "int", "nullable": true, "pii": false},
+    {"name": "support_tickets_30d", "type": "int", "nullable": false, "pii": false},
+    {"name": "kyc_status", "type": "string", "nullable": false, "pii": false},
+    {"name": "pep_flag", "type": "boolean", "nullable": true, "pii": false},
+    {"name": "account_tenure_days", "type": "int", "nullable": true, "pii": false},
+    {"name": "failed_login_30d", "type": "int", "nullable": false, "pii": false},
+    {"name": "consent_analytics", "type": "boolean", "nullable": false, "pii": false},
+    {"name": "consent_ai_model", "type": "boolean", "nullable": false, "pii": false},
+    {"name": "consent_marketing", "type": "boolean", "nullable": false, "pii": false},
+    {"name": "data_quality_score", "type": "decimal(3,2)", "nullable": false, "pii": false}
+  ]
+}
+```
+
+---
+
+## 14. Appendix: Glossary
 
 - **CAR:** Customer Analytics Record
 - **PII:** Personally Identifiable Information
