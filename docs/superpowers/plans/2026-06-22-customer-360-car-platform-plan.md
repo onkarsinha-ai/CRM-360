@@ -58,7 +58,8 @@ crm-360/
 │   └── kms.tf
 ├── data_quality/
 │   └── expectations/
-│       └── car_expectations.json
+│       ├── car_expectations.json
+│       └── car_schema_v1.json
 └── tests/
     ├── __init__.py
     ├── conftest.py                              # Shared fixtures
@@ -630,18 +631,19 @@ git commit -m "feat: add CAR party token pseudonymizer"
 
 ---
 
-## Task 7: Implement CAR Aggregator
+## Task 7: Implement CAR Aggregators
 
 **Files:**
 - Create: `src/car/aggregator.py`
 - Create: `tests/car/test_aggregator.py`
 
-- [ ] **Step 1: Write the failing test**
+- [ ] **Step 1: Write the failing tests**
 
 ```python
 # tests/car/test_aggregator.py
 import pandas as pd
-from car.aggregator import aggregate_financial_features
+import pytest
+from car.aggregator import aggregate_financial_features, aggregate_behavioral_features
 
 
 def test_financial_aggregations():
@@ -660,12 +662,27 @@ def test_financial_aggregations():
     assert len(result) == 1
     row = result.iloc[0]
     assert row["txn_count_30d"] == 3
+    assert row["avg_balance_30d"] == pytest.approx(60.0, 0.01)
     assert row["inflow_30d"] == 150.0
     assert row["outflow_30d"] == 30.0
     assert row["product_count"] == 2
+
+
+def test_behavioral_aggregations():
+    events = pd.DataFrame({
+        "mal_party_id": ["p1", "p1", "p1"],
+        "event_name": ["login_success", "feature_used", "login_success"],
+        "event_date": pd.to_datetime(["2024-01-01", "2024-01-02", "2024-01-05"]),
+    })
+    result = aggregate_behavioral_features(events, as_of="2024-02-01")
+    assert len(result) == 1
+    row = result.iloc[0]
+    assert row["app_sessions_30d"] == 3
+    assert row["unique_features_used_30d"] == 2
+    assert row["last_login_days"] == 27
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [ ] **Step 2: Run tests to verify they fail**
 
 Run: `pytest tests/car/test_aggregator.py -v`
 Expected: FAIL with "ImportError"
@@ -695,17 +712,63 @@ def aggregate_financial_features(
         (transactions["txn_date"] >= start) & (transactions["txn_date"] <= as_of_dt)
     ].copy()
 
-    grouped = filtered.groupby("mal_party_id").agg(
+    counts = filtered.groupby("mal_party_id").agg(
+        avg_balance_30d=("amount", "mean"),
         txn_count_30d=("amount", "count"),
-        inflow_30d=("amount", lambda x: x[filtered.loc[x.index, "txn_type"] == "credit"].sum()),
-        outflow_30d=("amount", lambda x: x[filtered.loc[x.index, "txn_type"] == "debit"].sum()),
     ).reset_index()
 
+    inflow = (
+        filtered[filtered["txn_type"] == "credit"]
+        .groupby("mal_party_id")["amount"]
+        .sum()
+        .reset_index(name="inflow_30d")
+    )
+
+    outflow = (
+        filtered[filtered["txn_type"] == "debit"]
+        .groupby("mal_party_id")["amount"]
+        .sum()
+        .reset_index(name="outflow_30d")
+    )
+
     product_count = accounts.groupby("mal_party_id").size().reset_index(name="product_count")
-    return grouped.merge(product_count, on="mal_party_id", how="left")
+
+    result = counts.merge(inflow, on="mal_party_id", how="left")
+    result = result.merge(outflow, on="mal_party_id", how="left")
+    result = result.merge(product_count, on="mal_party_id", how="left")
+    return result.fillna({"inflow_30d": 0.0, "outflow_30d": 0.0})
+
+
+def aggregate_behavioral_features(
+    events: pd.DataFrame,
+    as_of: str | datetime,
+    lookback_days: int = 30,
+) -> pd.DataFrame:
+    """Aggregate behavioral features from Amplitude-style events."""
+    as_of_dt = pd.to_datetime(as_of)
+    start = as_of_dt - timedelta(days=lookback_days)
+
+    filtered = events[
+        (events["event_date"] >= start) & (events["event_date"] <= as_of_dt)
+    ].copy()
+
+    sessions = filtered.groupby("mal_party_id").agg(
+        app_sessions_30d=("event_name", "count"),
+        unique_features_used_30d=("event_name", "nunique"),
+    ).reset_index()
+
+    last_login = (
+        filtered[filtered["event_name"] == "login_success"]
+        .groupby("mal_party_id")["event_date"]
+        .max()
+        .reset_index(name="last_login_date")
+    )
+    last_login["last_login_days"] = (as_of_dt - last_login["last_login_date"]).dt.days
+
+    return sessions.merge(last_login[["mal_party_id", "last_login_days"]], on="mal_party_id", how="left")
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
+- [ ] **Step 4: Run tests to verify they pass**
 
 Run: `pytest tests/car/test_aggregator.py -v`
 Expected: PASS
@@ -714,7 +777,7 @@ Expected: PASS
 
 ```bash
 git add src/car/aggregator.py tests/car/test_aggregator.py
-git commit -m "feat: add CAR financial feature aggregator"
+git commit -m "feat: add CAR financial and behavioral feature aggregators"
 ```
 
 ---
@@ -983,6 +1046,12 @@ variable "environment" {
   type        = string
   default     = "prod"
 }
+
+variable "redshift_admin_password" {
+  description = "Admin password for Redshift Serverless"
+  type        = string
+  sensitive   = true
+}
 ```
 
 - [ ] **Step 3: Write `terraform/s3.tf`**
@@ -1078,8 +1147,13 @@ output "kms_key_arn" {
 
 - [ ] **Step 9: Validate Terraform syntax**
 
-Run: `cd terraform && terraform fmt -check`
-Expected: PASS (no formatting errors)
+Run:
+```bash
+cd terraform
+terraform fmt -check
+terraform validate
+```
+Expected: `terraform fmt -check` passes and `terraform validate` reports "Success! The configuration is valid."
 
 - [ ] **Step 10: Commit**
 
@@ -1094,6 +1168,7 @@ git commit -m "feat: add Terraform infrastructure stubs"
 
 **Files:**
 - Create: `data_quality/expectations/car_expectations.json`
+- Create: `data_quality/expectations/car_schema_v1.json`
 
 - [ ] **Step 1: Write expectation suite**
 
@@ -1133,16 +1208,24 @@ git commit -m "feat: add Terraform infrastructure stubs"
 }
 ```
 
-- [ ] **Step 2: Validate JSON**
+- [ ] **Step 2: Write CAR schema contract**
 
-Run: `python -m json.tool data_quality/expectations/car_expectations.json > /dev/null`
+Create `data_quality/expectations/car_schema_v1.json` with the column contract from the design spec Appendix 13.
+
+- [ ] **Step 3: Validate JSON files**
+
+Run:
+```bash
+python -c "import json; json.load(open('data_quality/expectations/car_expectations.json'))"
+python -c "import json; json.load(open('data_quality/expectations/car_schema_v1.json'))"
+```
 Expected: No output (valid JSON)
 
-- [ ] **Step 3: Commit**
+- [ ] **Step 4: Commit**
 
 ```bash
-git add data_quality/expectations/car_expectations.json
-git commit -m "feat: add CAR data quality expectation suite"
+git add data_quality/expectations/
+git commit -m "feat: add CAR data quality expectation suite and schema contract"
 ```
 
 ---
@@ -1152,6 +1235,8 @@ git commit -m "feat: add CAR data quality expectation suite"
 **Files:**
 - Create: `docs/erd/customer_360_erd.md`
 - Create: `docs/erd/car_erd.md`
+- Create: `docs/erd/customer_360_erd.svg`
+- Create: `docs/erd/car_erd.svg`
 
 - [ ] **Step 1: Write Customer 360 ERD source**
 
@@ -1191,11 +1276,28 @@ erDiagram
 ```
 ```
 
-- [ ] **Step 3: Commit**
+- [ ] **Step 3: Render SVG diagrams**
+
+Install Mermaid CLI (requires Node.js):
+
+```bash
+npm install -g @mermaid-js/mermaid-cli
+```
+
+Render:
+
+```bash
+mmdc -i docs/erd/customer_360_erd.md -o docs/erd/customer_360_erd.svg
+mmdc -i docs/erd/car_erd.md -o docs/erd/car_erd.svg
+```
+
+Expected: Two `.svg` files created without errors.
+
+- [ ] **Step 4: Commit**
 
 ```bash
 git add docs/erd/
-git commit -m "docs: add ERD diagram sources"
+git commit -m "docs: add ERD diagram sources and rendered SVGs"
 ```
 
 ---
@@ -1228,12 +1330,16 @@ This package contains the architecture, schema design, sample code, and infrastr
 | PII tier views | `sql/views/pii_tier_views.sql` |
 | Infrastructure-as-code | `terraform/` |
 | Data quality checks | `data_quality/expectations/car_expectations.json` |
+| CAR schema contract | `data_quality/expectations/car_schema_v1.json` |
 
 ## How to Run Tests
 
 ```bash
 python -m venv .venv
+# On macOS/Linux:
 source .venv/bin/activate
+# On Windows:
+# .venv\Scripts\activate
 pip install -r requirements-dev.txt
 pytest
 ```
@@ -1277,7 +1383,10 @@ Replace the skeleton with the full README including the test command and submiss
 Run:
 ```bash
 python -m venv .venv
+# On macOS/Linux:
 source .venv/bin/activate
+# On Windows:
+# .venv\Scripts\activate
 pip install -r requirements-dev.txt
 pytest --cov=src --cov-report=term-missing
 ```
