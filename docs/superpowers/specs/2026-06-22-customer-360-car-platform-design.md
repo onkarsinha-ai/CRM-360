@@ -43,7 +43,7 @@ This document designs a unified Customer 360 and Customer Analytics Record (CAR)
 | Processing | AWS Glue (PySpark) | Cleansing, identity resolution, CAR generation |
 | Analytics | Redshift Serverless | Customer 360 marts and ad-hoc SQL |
 | Governance | Lake Formation + KMS | Column/row-level access, encryption |
-| Metadata | RDS/Aurora PostgreSQL | Consent registry, audit log, config |
+| Metadata | RDS/Aurora PostgreSQL (single Aurora Serverless v2 cluster in the data VPC) | Consent registry, audit log, config |
 | Orchestration | Step Functions + EventBridge | Pipeline scheduling and failure handling |
 | Monitoring | CloudWatch + SNS | SLA alerts and data quality notifications |
 
@@ -113,6 +113,7 @@ s3://mal-data-lake/
 - Weights will be tuned against a labeled evaluation set; initial weights: name+DOB 0.4, email 0.3, phone 0.3.
 - Threshold: match score ≥0.85 for medium confidence; <0.85 quarantined for manual review.
 - This pass is intentionally excluded from the v1 data flow to de-risk the Q2 launch.
+- The v1 pipeline writes only `high` confidence records (from Pass 1). The `match_confidence` column and identity resolution job are designed so Pass 2 can be added later without schema changes.
 
 ### 4.3 Survivorship Rules
 
@@ -222,7 +223,7 @@ erDiagram
 | kyc_updated_at | TIMESTAMP | |
 | match_confidence | VARCHAR(20) | high / medium / low |
 | pep_flag | BOOLEAN | Politically exposed person flag from KYC |
-| account_tenure_days | INT | Nightly computed from earliest `party_account.open_date` across all active accounts; stored to simplify CAR joins |
+| account_tenure_days | INT | Nightly computed from earliest active `party_account.open_date`; stored in the golden record snapshot. `party` is treated as a nightly snapshot of resolved attributes, not an SCD Type 2 table. |
 | created_at | TIMESTAMP | |
 | updated_at | TIMESTAMP | |
 
@@ -311,7 +312,7 @@ erDiagram
 
 ### 6.2 Technical Controls
 
-- **T0 (Platform tier):** Granted to data platform engineers via IAM roles. Includes read access to raw S3 zones, Glue job development, KMS operations, and read-only access to curated non-PII tables (e.g., `car_daily`) for operational debugging. Access to `customer_360.party` and other PII tables requires temporary T1 role assumption through a documented break-glass process: approval via ServiceNow ticket, 4-hour time-bound role, full audit trail.
+- **T0 (Platform tier):** Granted to data platform engineers via IAM roles. Includes read access to raw S3 zones (which may contain PII at rest, encrypted and audit-logged), Glue job development, KMS operations, and read-only access to curated non-PII tables (e.g., `car_daily`) for operational debugging. Access to `customer_360.party` and other Redshift PII tables requires temporary T1 role assumption through a documented break-glass process: approval via ServiceNow ticket, 4-hour time-bound role, full audit trail.
 - **Lake Formation:** column-level grants on S3 and Redshift Spectrum for T1/T2/T3.
 - **Redshift dynamic data masking:** masks email/phone for T2 users automatically.
 - **Pseudonymization:** `party_token = SHA-256(mal_party_id || daily_salt)`; reversible only by T0 via salt lookup in Secrets Manager.
@@ -383,6 +384,8 @@ The Customer Analytics Record (CAR) is a daily, pseudonymized feature record: on
 ### 7.3 Population Logic
 
 Count features (`support_tickets_30d`, `failed_login_30d`) are defaulted to `0` because absence of events is semantically zero. Financial and behavioral features remain nullable when source data is absent to preserve the distinction between "no activity" and "insufficient data."
+
+```sql
 WITH financial_features AS (
   SELECT
     a.mal_party_id,
@@ -465,6 +468,8 @@ CROSS JOIN config.daily_salt s
 WHERE c.consent_analytics = TRUE AND c.consent_ai_model = TRUE;
 ```
 
+**Consent default policy:** customers with no consent record are excluded from CAR (default-deny). This is intentional for GDPR alignment; only explicit `granted` statuses are included.
+
 ### 7.4 Refresh Cadence
 
 - **Daily batch** starts at 02:00 UTC after all source loads complete.
@@ -508,7 +513,7 @@ WHERE c.consent_analytics = TRUE AND c.consent_ai_model = TRUE;
 Row-level validation checks run before CAR export. A row "passes" only when all applicable checks pass. Target: ≥99.5% of CAR rows pass per day.
 
 - Schema conformance for all incoming sources.
-- Row count variance vs prior day (±20%).
+- Row count variance vs prior day: warning at ±20%, hard failure and pipeline halt at ±50%.
 - Duplicate `mal_party_id` detection.
 - Null rate thresholds per column, configured in `config.data_quality_rules`:
   - `mal_party_id`, `party_token`, `snapshot_date`: 0% null.
