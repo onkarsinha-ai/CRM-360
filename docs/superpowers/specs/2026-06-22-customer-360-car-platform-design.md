@@ -242,6 +242,7 @@ erDiagram
 | account_id | VARCHAR(255) | PK |
 | mal_party_id | VARCHAR(36) | FK |
 | account_type | VARCHAR(50) | savings / current / investment |
+| shariah_product_code | VARCHAR(50) | e.g., mudarabah, wadiah, takaful; null if not classified |
 | open_date | DATE | |
 | status | VARCHAR(50) | active / dormant / closed |
 | currency | VARCHAR(3) | |
@@ -310,7 +311,7 @@ erDiagram
 
 ### 6.2 Technical Controls
 
-- **T0 (Platform tier):** Granted only to data platform engineers via IAM roles for raw S3, Glue job development, and KMS operations. T0 is strictly infrastructure-level; it does not grant access to Customer 360 or CAR tables. Operational debugging in Redshift requires temporary T1 role assumption via a documented break-glass escalation path.
+- **T0 (Platform tier):** Granted to data platform engineers via IAM roles. Includes read access to raw S3 zones, Glue job development, KMS operations, and read-only access to curated non-PII tables (e.g., `car_daily`) for operational debugging. Access to `customer_360.party` and other PII tables requires temporary T1 role assumption through a documented break-glass process: approval via ServiceNow ticket, 4-hour time-bound role, full audit trail.
 - **Lake Formation:** column-level grants on S3 and Redshift Spectrum for T1/T2/T3.
 - **Redshift dynamic data masking:** masks email/phone for T2 users automatically.
 - **Pseudonymization:** `party_token = SHA-256(mal_party_id || daily_salt)`; reversible only by T0 via salt lookup in Secrets Manager.
@@ -368,7 +369,7 @@ The Customer Analytics Record (CAR) is a daily, pseudonymized feature record: on
 | product_count | INT | Number of active products |
 | app_sessions_30d | INT | Mobile app sessions |
 | unique_features_used_30d | INT | Count of distinct features used |
-| last_login_days | INT | Days since last app login |
+| last_login_days | INT | Days since last *successful* app login |
 | support_tickets_30d | INT | Support cases raised |
 | kyc_status | VARCHAR(50) | KYC status |
 | pep_flag | BOOLEAN | Politically exposed person |
@@ -377,12 +378,11 @@ The Customer Analytics Record (CAR) is a daily, pseudonymized feature record: on
 | consent_analytics | BOOLEAN | |
 | consent_ai_model | BOOLEAN | |
 | consent_marketing | BOOLEAN | |
-| data_quality_score | DECIMAL(3,2) | Placeholder 1.00 in v1; v2 will compute from per-column completeness weights (see Section 9.1) |
+| data_quality_score | DECIMAL(3,2) | Placeholder 1.00 in v1; v2 will compute from per-column completeness weights. The ≥99.5% daily quality pass rate refers to row-level validation checks in Section 9.1, not this column. |
 
 ### 7.3 Population Logic
 
-```sql
--- Pseudocode for CAR v1 daily build
+Count features (`support_tickets_30d`, `failed_login_30d`) are defaulted to `0` because absence of events is semantically zero. Financial and behavioral features remain nullable when source data is absent to preserve the distinction between "no activity" and "insufficient data."
 WITH financial_features AS (
   SELECT
     a.mal_party_id,
@@ -400,10 +400,18 @@ behavioral_features AS (
   SELECT
     u.mal_party_id,
     COUNT(*) AS app_sessions_30d,
-    COUNT(DISTINCT event_name) AS unique_features_used_30d,
-    DATEDIFF(day, MAX(event_date), CURRENT_DATE) AS last_login_days
+    COUNT(DISTINCT event_name) AS unique_features_used_30d
   FROM curated.amplitude_events u
   WHERE event_date BETWEEN CURRENT_DATE - INTERVAL '30 days' AND CURRENT_DATE - INTERVAL '1 day'
+  GROUP BY u.mal_party_id
+),
+successful_login_features AS (
+  SELECT
+    u.mal_party_id,
+    DATEDIFF(day, MAX(event_date), CURRENT_DATE) AS last_login_days
+  FROM curated.amplitude_events u
+  WHERE event_name = 'login_success'
+    AND event_date BETWEEN CURRENT_DATE - INTERVAL '30 days' AND CURRENT_DATE - INTERVAL '1 day'
   GROUP BY u.mal_party_id
 ),
 support_features AS (
@@ -436,7 +444,7 @@ SELECT
   f.product_count,
   b.app_sessions_30d,
   b.unique_features_used_30d,
-  b.last_login_days,
+  sl.last_login_days,
   COALESCE(sf.support_tickets_30d, 0) AS support_tickets_30d,
   p.kyc_status,
   p.pep_flag,
@@ -449,6 +457,7 @@ SELECT
 FROM customer_360.party p
 LEFT JOIN financial_features f ON p.mal_party_id = f.mal_party_id
 LEFT JOIN behavioral_features b ON p.mal_party_id = b.mal_party_id
+LEFT JOIN successful_login_features sl ON p.mal_party_id = sl.mal_party_id
 LEFT JOIN support_features sf ON p.mal_party_id = sf.mal_party_id
 LEFT JOIN login_features lf ON p.mal_party_id = lf.mal_party_id
 LEFT JOIN analytics.consent_summary c ON p.mal_party_id = c.mal_party_id
@@ -495,6 +504,8 @@ WHERE c.consent_analytics = TRUE AND c.consent_ai_model = TRUE;
 ## 9. Error Handling, Data Quality & Testing
 
 ### 9.1 Data Quality Checks
+
+Row-level validation checks run before CAR export. A row "passes" only when all applicable checks pass. Target: ≥99.5% of CAR rows pass per day.
 
 - Schema conformance for all incoming sources.
 - Row count variance vs prior day (±20%).
@@ -618,7 +629,7 @@ The following JSON contract defines the columns, types, and nullability for the 
     {"name": "consent_analytics", "type": "boolean", "nullable": false, "pii": false},
     {"name": "consent_ai_model", "type": "boolean", "nullable": false, "pii": false},
     {"name": "consent_marketing", "type": "boolean", "nullable": false, "pii": false},
-    {"name": "data_quality_score", "type": "decimal(3,2)", "nullable": false, "pii": false}
+    {"name": "data_quality_score", "type": "decimal(3,2)", "nullable": false, "pii": false, "note": "placeholder 1.00 in v1"}
   ]
 }
 ```
