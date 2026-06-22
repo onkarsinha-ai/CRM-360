@@ -1,0 +1,6 @@
+{
+  "devDependencies": {
+    "@mermaid-js/mermaid-cli": "^11.15.0",
+    "md-to-pdf": "^5.2.5"
+  }
+}

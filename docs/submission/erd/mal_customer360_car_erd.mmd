@@ -1,0 +1,94 @@
+erDiagram
+    PARTY ||--o{ PARTY_SOURCE_XREF : has
+    PARTY ||--o{ PARTY_ACCOUNT : owns
+    PARTY ||--o{ PARTY_CONTACT : has
+    PARTY ||--o{ PARTY_CONSENT : grants
+    PARTY ||--o{ PARTY_RELATIONSHIP : relates_to
+    PARTY ||--o{ CAR_DAILY : produces
+
+    PARTY {
+        varchar mal_party_id PK
+        varchar legal_name
+        date date_of_birth
+        varchar primary_email
+        varchar primary_phone
+        varchar primary_address
+        varchar kyc_status
+        timestamp kyc_updated_at
+        varchar match_confidence
+        boolean pep_flag
+        int account_tenure_days
+        timestamp created_at
+        timestamp updated_at
+    }
+
+    PARTY_SOURCE_XREF {
+        varchar mal_party_id FK
+        varchar source_system
+        varchar source_entity
+        varchar source_id PK
+        varchar source_record_hash
+        timestamp linked_at
+    }
+
+    PARTY_ACCOUNT {
+        varchar account_id PK
+        varchar mal_party_id FK
+        varchar account_type
+        varchar shariah_product_code
+        date open_date
+        varchar status
+        varchar currency
+    }
+
+    PARTY_CONTACT {
+        varchar contact_id PK
+        varchar mal_party_id FK
+        varchar contact_type
+        varchar value
+        boolean verified
+        timestamp valid_from
+        timestamp valid_to
+    }
+
+    PARTY_CONSENT {
+        varchar consent_id PK
+        varchar mal_party_id FK
+        varchar purpose
+        varchar channel
+        varchar status
+        timestamp recorded_at
+        varchar source_system
+    }
+
+    PARTY_RELATIONSHIP {
+        varchar relationship_id PK
+        varchar from_party_id FK
+        varchar to_party_id FK
+        varchar relationship_type
+        date valid_from
+        date valid_to
+    }
+
+    CAR_DAILY {
+        string party_token
+        date snapshot_date
+        string match_confidence
+        decimal avg_balance_30d
+        int txn_count_30d
+        decimal inflow_30d
+        decimal outflow_30d
+        int product_count
+        int app_sessions_30d
+        int unique_features_used_30d
+        int last_login_days
+        int support_tickets_30d
+        string kyc_status
+        boolean pep_flag
+        int account_tenure_days
+        int failed_login_30d
+        boolean consent_analytics
+        boolean consent_ai_model
+        boolean consent_marketing
+        decimal data_quality_score
+    }
