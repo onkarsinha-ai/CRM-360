@@ -14,7 +14,7 @@ This document designs a unified Customer 360 and Customer Analytics Record (CAR)
 
 **Key decisions**
 - **Lakehouse-first architecture** on AWS (S3 + Glue + Redshift Serverless) for flexibility, scale, and ML readiness.
-- **Deterministic + probabilistic identity resolution** to build a golden `mal_party_id`.
+- **Deterministic identity resolution for v1 launch** (national ID, email, phone, account number); probabilistic matching for unresolved clusters deferred to Days 61–90.
 - **Explicit PII tiering** (T0–T3) with Lake Formation, dynamic masking, and tokenization.
 - **Daily CAR v1 snapshot** delivered as Parquet to S3 and exposed in Redshift for ad-hoc exploration.
 
@@ -100,17 +100,19 @@ s3://mal-data-lake/
 | 5 | Device ID / Advertising ID | Amplitude | Medium |
 | 6 | Name + DOB (fuzzy) | Core banking, Salesforce | Low |
 
-### 4.2 Two-Pass Matching
+### 4.2 Matching Strategy
 
-**Pass 1: Deterministic**
+**Pass 1: Deterministic (v1 launch scope)**
 - Exact match on national ID, account number, email, and mobile phone.
-- Each connected component receives a provisional `mal_party_id`.
+- Each connected component receives a `mal_party_id`.
+- Sets `match_confidence = high`.
 
-**Pass 2: Probabilistic**
-- For records not resolved in Pass 1, run weighted fuzzy matching on name + DOB + phone/email.
-- Use a connected-components/graph approach (e.g., Spark GraphX or `splink`).
-- Assign `match_confidence = high | medium | low`.
-- Quarantine `low` confidence clusters for manual review.
+**Pass 2: Probabilistic (post-launch, Days 61–90)**
+- For records not resolved by Pass 1, run weighted fuzzy matching on name + DOB + phone/email.
+- Candidate tooling: Spark GraphX or `splink`.
+- Weights will be tuned against a labeled evaluation set; initial weights: name+DOB 0.4, email 0.3, phone 0.3.
+- Threshold: match score ≥0.85 for medium confidence; <0.85 quarantined for manual review.
+- This pass is intentionally excluded from the v1 data flow to de-risk the Q2 launch.
 
 ### 4.3 Survivorship Rules
 
@@ -151,7 +153,7 @@ crm = crm.withColumn("email_key", norm("email")) \
 bank_customer = bank_customer.withColumn("email_key", norm("email")) \
                              .withColumn("phone_key", norm("phone"))
 
-# Pass 1: deterministic edges
+# Deterministic edges for v1 launch
 edges = (
     crm.join(bank_customer, on="national_id", how="inner")
        .selectExpr("crm.source_id as src_a", "bank_customer.source_id as src_b", "'national_id' as match_key", "1.0 as score")
@@ -219,7 +221,8 @@ erDiagram
 | kyc_status | VARCHAR(50) | verified / pending / rejected |
 | kyc_updated_at | TIMESTAMP | |
 | match_confidence | VARCHAR(20) | high / medium / low |
-| pii_tier | VARCHAR(10) | T1 / T2 / T3 |
+| pep_flag | BOOLEAN | Politically exposed person flag from KYC |
+| account_tenure_days | INT | Computed as days since earliest `party_account.open_date` |
 | created_at | TIMESTAMP | |
 | updated_at | TIMESTAMP | |
 
@@ -275,9 +278,20 @@ erDiagram
 | valid_from | DATE | |
 | valid_to | DATE | |
 
-### 5.3 Key Data Marts
+### 5.3 Consent Summary Table
 
-- **`mart_customer_profile`:** one row per `mal_party_id`, latest golden attributes, PII tier tags.
+**`analytics.consent_summary`** (materialized daily from `party_consent`)
+| Column | Type | Notes |
+|---|---|---|
+| mal_party_id | VARCHAR(36) | FK |
+| consent_analytics | BOOLEAN | Latest status for analytics purpose |
+| consent_ai_model | BOOLEAN | Latest status for AI model purpose |
+| consent_marketing | BOOLEAN | Latest status for marketing purpose |
+| latest_consent_at | TIMESTAMP | Most recent consent change |
+
+### 5.4 Key Data Marts
+
+- **`mart_customer_profile`:** one row per `mal_party_id`, latest golden attributes, consent flags, and match confidence.
 - **`mart_customer_engagement`:** aggregated Salesforce + Amplitude interactions.
 - **`mart_customer_financial`:** balances, transaction counts, product holdings.
 
@@ -289,14 +303,15 @@ erDiagram
 
 | Tier | Role examples | Data access | Masking |
 |---|---|---|---|
-| T0 — Raw | Data platform engineers | Raw S3, KMS decrypt | None (IAM + KMS only) |
+| T0 — Platform | Data platform engineers | Raw S3 buckets, KMS decrypt keys, Glue scripts | Not a database tier; access controlled via IAM + KMS + Lake Formation |
 | T1 — Privileged | Fraud ops, KYC analysts | Full PII in `customer_360.party*` | Unmasked; full audit log |
 | T2 — Marketing/Analytics | Growth analysts, product | Hashed IDs + masked contact info | Email/phone masked; name tokenized |
 | T3 — AI/ML | Data scientists | Pseudonymized feature sets only | No direct PII; `party_token` only |
 
 ### 6.2 Technical Controls
 
-- **Lake Formation:** column-level grants on S3 and Redshift Spectrum.
+- **T0 (Platform tier):** Granted only to data platform engineers via IAM roles for raw S3, Glue job development, and KMS operations. No Redshift views or masking apply because T0 operates on raw infrastructure.
+- **Lake Formation:** column-level grants on S3 and Redshift Spectrum for T1/T2/T3.
 - **Redshift dynamic data masking:** masks email/phone for T2 users automatically.
 - **Pseudonymization:** `party_token = SHA-256(mal_party_id || daily_salt)`; reversible only by T0 via salt lookup in Secrets Manager.
 - **Row filters:** consent flags restrict rows by purpose.
@@ -390,6 +405,24 @@ behavioral_features AS (
   FROM curated.amplitude_events u
   WHERE event_date BETWEEN CURRENT_DATE - INTERVAL '30 days' AND CURRENT_DATE - INTERVAL '1 day'
   GROUP BY u.mal_party_id
+),
+support_features AS (
+  SELECT
+    x.mal_party_id,
+    COUNT(*) AS support_tickets_30d
+  FROM customer_360.party_source_xref x
+  JOIN raw.salesforce_case sc ON x.source_id = sc.contact_id AND x.source_system = 'salesforce'
+  WHERE sc.created_date BETWEEN CURRENT_DATE - INTERVAL '30 days' AND CURRENT_DATE - INTERVAL '1 day'
+  GROUP BY x.mal_party_id
+),
+login_features AS (
+  SELECT
+    u.mal_party_id,
+    COUNT(*) AS failed_login_30d
+  FROM curated.amplitude_events u
+  WHERE event_name = 'login_failed'
+    AND event_date BETWEEN CURRENT_DATE - INTERVAL '30 days' AND CURRENT_DATE - INTERVAL '1 day'
+  GROUP BY u.mal_party_id
 )
 INSERT INTO analytics.car_daily
 SELECT
@@ -404,11 +437,11 @@ SELECT
   b.app_sessions_30d,
   b.unique_features_used_30d,
   b.last_login_days,
-  COALESCE(t.support_tickets_30d, 0) AS support_tickets_30d,
+  COALESCE(sf.support_tickets_30d, 0) AS support_tickets_30d,
   p.kyc_status,
   p.pep_flag,
   p.account_tenure_days,
-  COALESCE(l.failed_login_30d, 0) AS failed_login_30d,
+  COALESCE(lf.failed_login_30d, 0) AS failed_login_30d,
   c.consent_analytics,
   c.consent_ai_model,
   c.consent_marketing,
@@ -416,6 +449,8 @@ SELECT
 FROM customer_360.party p
 LEFT JOIN financial_features f ON p.mal_party_id = f.mal_party_id
 LEFT JOIN behavioral_features b ON p.mal_party_id = b.mal_party_id
+LEFT JOIN support_features sf ON p.mal_party_id = sf.mal_party_id
+LEFT JOIN login_features lf ON p.mal_party_id = lf.mal_party_id
 LEFT JOIN analytics.consent_summary c ON p.mal_party_id = c.mal_party_id
 CROSS JOIN config.daily_salt s
 WHERE c.consent_analytics = TRUE AND c.consent_ai_model = TRUE;
@@ -465,7 +500,11 @@ WHERE c.consent_analytics = TRUE AND c.consent_ai_model = TRUE;
 - Row count variance vs prior day (±20%).
 - Duplicate `mal_party_id` detection.
 - Null rate thresholds per column.
-- PII leakage detection on CAR output.
+- **PII leakage detection on CAR output:**
+  - Column whitelist check: CAR output may only contain columns listed in `car_schema_v1.json`.
+  - Regex scan for email, phone, and national ID patterns in string columns.
+  - Automated comparison against a blocklist of PII column names.
+  - Any detection halts the pipeline and routes output to `s3://mal-data-lake/quarantine/pii_leakage/`.
 - Identity resolution: flag clusters with >5 source records or conflicting high-confidence keys.
 
 ### 9.2 Error Handling
@@ -495,7 +534,7 @@ WHERE c.consent_analytics = TRUE AND c.consent_ai_model = TRUE;
 - Build ingestion pipelines: DMS for Salesforce/core banking, Firehose for Amplitude.
 - Implement deterministic identity resolution and golden record v1.
 - Create `party`, `party_account`, `party_contact`, `party_consent` tables.
-- Establish T0/T1/T2 access controls.
+- Establish T0/T1/T2/T3 access controls, including AI team Redshift role and S3 export policy.
 - Set up consent registry and audit logging.
 
 ### Days 31–60: CAR v1 + AI Interface
