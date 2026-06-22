@@ -6,7 +6,7 @@
 
 **Architecture:** A modular Python package implements deterministic identity resolution and CAR feature engineering. SQL DDL scripts define the Customer 360 and CAR schemas. Terraform stubs provision the AWS lakehouse foundation. Great Expectations suites validate the CAR output. All artifacts are wired together by a clear README.
 
-**Tech Stack:** Python 3.12, pytest, pandas, Terraform (AWS provider), Redshift SQL, Great Expectations, Mermaid CLI for ERD rendering.
+**Tech Stack:** Python 3.12, pytest, pandas, Terraform (AWS provider), Redshift SQL, Great Expectations, Node.js + Mermaid CLI for ERD rendering.
 
 ---
 
@@ -548,7 +548,7 @@ def build_golden_records(
         cluster_records = source_index.loc[list(component)].reset_index()
         survivor_values = apply_survivorship(cluster_records)
         records.append({
-            "mal_party_id": str(uuid.uuid4()),
+            "mal_party_id": str(uuid.uuid7()),
             "legal_name": survivor_values["legal_name"],
             "email": survivor_values["email"],
             "phone": survivor_values["phone"],
@@ -613,7 +613,11 @@ import hashlib
 
 
 def generate_party_token(mal_party_id: str, salt: str) -> str:
-    """Generate a deterministic, pseudonymized party token."""
+    """Generate a deterministic, pseudonymized party token.
+
+    Uses SHA-256 over "mal_party_id:salt" (colon delimiter chosen for clarity
+    and to avoid collisions with values containing the salt).
+    """
     return hashlib.sha256(f"{mal_party_id}:{salt}".encode("utf-8")).hexdigest()
 ```
 
@@ -647,6 +651,8 @@ from car.aggregator import aggregate_financial_features, aggregate_behavioral_fe
 
 
 def test_financial_aggregations():
+    # avg_balance_30d here is a simplified mean-of-transactions placeholder.
+    # True daily-balance average requires end-of-day balance snapshots.
     transactions = pd.DataFrame({
         "account_id": ["acc-1", "acc-1", "acc-2"],
         "mal_party_id": ["p1", "p1", "p1"],
@@ -704,7 +710,12 @@ def aggregate_financial_features(
     as_of: str | datetime,
     lookback_days: int = 30,
 ) -> pd.DataFrame:
-    """Aggregate financial features for CAR over a lookback window."""
+    """Aggregate financial features for CAR over a lookback window.
+
+    Note: avg_balance_30d is a simplified placeholder using mean transaction
+    amount. The true "average daily balance" requires end-of-day balance
+    snapshots from the core banking system and will be refined in v2.
+    """
     as_of_dt = pd.to_datetime(as_of)
     start = as_of_dt - timedelta(days=lookback_days)
 
@@ -792,6 +803,8 @@ git commit -m "feat: add CAR financial and behavioral feature aggregators"
 
 ```sql
 -- Customer 360 schema for Redshift
+-- Note: Redshift accepts FOREIGN KEY syntax but does not enforce referential
+-- integrity. Constraints are informational; enforcement lives in ETL.
 CREATE SCHEMA IF NOT EXISTS customer_360;
 
 CREATE TABLE IF NOT EXISTS customer_360.party (
@@ -1067,6 +1080,29 @@ resource "aws_s3_bucket_versioning" "data_lake" {
     status = "Enabled"
   }
 }
+
+resource "aws_s3_bucket_lifecycle_configuration" "data_lake" {
+  bucket = aws_s3_bucket.data_lake.id
+
+  rule {
+    id     = "raw-zone-transition"
+    status = "Enabled"
+
+    filter {
+      prefix = "raw/"
+    }
+
+    transition {
+      days          = 90
+      storage_class = "STANDARD_IA"
+    }
+
+    transition {
+      days          = 365
+      storage_class = "GLACIER"
+    }
+  }
+}
 ```
 
 - [ ] **Step 4: Write `terraform/glue.tf`**
@@ -1096,6 +1132,12 @@ resource "aws_redshiftserverless_namespace" "analytics" {
   db_name        = "customer360"
   admin_username = "admin"
   admin_user_password = var.redshift_admin_password
+}
+
+resource "aws_redshiftserverless_workgroup" "analytics" {
+  workgroup_name = "${var.project_name}-${var.environment}-wg"
+  namespace_name = aws_redshiftserverless_namespace.analytics.namespace_name
+  base_capacity  = 32
 }
 ```
 
@@ -1142,6 +1184,10 @@ output "data_lake_bucket" {
 
 output "kms_key_arn" {
   value = aws_kms_key.data_lake.arn
+}
+
+output "redshift_workgroup_endpoint" {
+  value = aws_redshiftserverless_workgroup.analytics.endpoint
 }
 ```
 
@@ -1210,7 +1256,38 @@ git commit -m "feat: add Terraform infrastructure stubs"
 
 - [ ] **Step 2: Write CAR schema contract**
 
-Create `data_quality/expectations/car_schema_v1.json` with the column contract from the design spec Appendix 13.
+Create `data_quality/expectations/car_schema_v1.json`:
+
+```json
+{
+  "schema_version": "1.0.0",
+  "table": "analytics.car_daily",
+  "partition_key": "snapshot_date",
+  "format": "parquet",
+  "columns": [
+    {"name": "party_token", "type": "string", "nullable": false, "pii": false},
+    {"name": "snapshot_date", "type": "date", "nullable": false, "pii": false},
+    {"name": "match_confidence", "type": "string", "nullable": false, "pii": false},
+    {"name": "avg_balance_30d", "type": "decimal(18,2)", "nullable": true, "pii": false},
+    {"name": "txn_count_30d", "type": "int", "nullable": true, "pii": false},
+    {"name": "inflow_30d", "type": "decimal(18,2)", "nullable": true, "pii": false},
+    {"name": "outflow_30d", "type": "decimal(18,2)", "nullable": true, "pii": false},
+    {"name": "product_count", "type": "int", "nullable": true, "pii": false},
+    {"name": "app_sessions_30d", "type": "int", "nullable": true, "pii": false},
+    {"name": "unique_features_used_30d", "type": "int", "nullable": true, "pii": false},
+    {"name": "last_login_days", "type": "int", "nullable": true, "pii": false},
+    {"name": "support_tickets_30d", "type": "int", "nullable": false, "pii": false},
+    {"name": "kyc_status", "type": "string", "nullable": false, "pii": false},
+    {"name": "pep_flag", "type": "boolean", "nullable": true, "pii": false},
+    {"name": "account_tenure_days", "type": "int", "nullable": true, "pii": false},
+    {"name": "failed_login_30d", "type": "int", "nullable": false, "pii": false},
+    {"name": "consent_analytics", "type": "boolean", "nullable": false, "pii": false},
+    {"name": "consent_ai_model", "type": "boolean", "nullable": false, "pii": false},
+    {"name": "consent_marketing", "type": "boolean", "nullable": false, "pii": false},
+    {"name": "data_quality_score", "type": "decimal(3,2)", "nullable": false, "pii": false, "note": "placeholder 1.00 in v1"}
+  ]
+}
+```
 
 - [ ] **Step 3: Validate JSON files**
 
@@ -1278,7 +1355,9 @@ erDiagram
 
 - [ ] **Step 3: Render SVG diagrams**
 
-Install Mermaid CLI (requires Node.js):
+Prerequisite: Node.js installed. Verify with `node --version`.
+
+Install Mermaid CLI:
 
 ```bash
 npm install -g @mermaid-js/mermaid-cli
@@ -1292,6 +1371,8 @@ mmdc -i docs/erd/car_erd.md -o docs/erd/car_erd.svg
 ```
 
 Expected: Two `.svg` files created without errors.
+
+Fallback: if `mmdc` is unavailable, the `.md` Mermaid sources remain valid deliverables and render natively in GitHub/GitLab.
 
 - [ ] **Step 4: Commit**
 
